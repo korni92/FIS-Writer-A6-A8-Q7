@@ -3,7 +3,9 @@
 **Tested / observed on:**
 - **DDP 1.0 (CAN):** Audi A8 4E (D3) with MMI 2G / 2G High (PeakCAN)
 - **DDP 2.0 (CAN):** Audi Instrument Cluster on Cluster CAN (`0x490` / `0x491`)
-- **Firmware-verified against:** Audi MMI 3G `P1001` (`MMI3GApplication`, SH-4 LE — `CDataDisplayPresCtrl v1.08` & `CDataDisplayDDP2PresCtrl v3.18`)
+- **Firmware-verified against:**
+  - Audi MMI 3G `P1001` — `MMI3GApplication` (SH-4 LE: `CDataDisplayPresCtrl v1.08` & `CDataDisplayDDP2PresCtrl v3.18`)
+  - Audi MMI 3G `P1001` — `MuIOC/V850app.bin` (V850E IOC: `cfTP20` TP 2.0 transport & `DDPS` DDP 2.0 MOST↔CAN gateway)
 
 <img width="997" height="771" alt="cluster" src="https://github.com/user-attachments/assets/94657e35-08e7-4df5-9fb7-f312ba62fa5d" />
 
@@ -13,11 +15,11 @@
 
 This protocol is **Audi DDP (Data Display Protocol)** — **not** VW/Audi BAP (though often mistaken for it).
 
-Inside the MMI head unit, the display controller speaks **MOST Function Block `0x90` (`DataDisplay`)**:
-- **DDP 1.0:** `FBlock 0x90`, `InstID 0x01` (MMI 2G & MMI 3G with CAN clusters such as A8 4E, A6 4F, Q7 4L, A4/A5 B8)
-- **DDP 2.0:** `FBlock 0x90`, `InstID 0x04` (MMI 3G / 3G+ newer clusters, both CAN-bridged and native MOST)
+Inside the MMI head unit, the display controller (`MMI3GApplication`) speaks **MOST Function Block `0x90` (`DataDisplay`)**:
+- **DDP 1.0:** `FBlock 0x90`, `InstID 0x01` (MMI 2G & MMI 3G with CAN clusters such as A8 4E, A6 4F, Q7 4L, A4/A5 B8). Bridged to CAN by the external **CAN Gateway (J533)**.
+- **DDP 2.0:** `FBlock 0x90`, `InstID 0x04` (MMI 3G / 3G+ newer clusters). On MMI 3G, the head unit's internal **V850 IOC (`V850app.bin`, module `DDPS`)** acts directly as the MOST/IPC ↔ Cluster CAN TP 2.0 (`0x490`/`0x491`) bridge (with an 8-slot, 100-byte max payload TX FIFO).
 
-On CAN-connected clusters, the **CAN Gateway (J533)** bridges MOST `FBlock 0x90` onto the **Cluster CAN bus (500 kbps)** using **VW/Audi TP 2.0** (`0x490` / `0x491`), mapping **`MOST FuncID 0x03XX ↔ CAN DDP Opcode 0xXX`** in the uniform format:
+On the Cluster CAN bus (**500 kbps**), DDP messages travel over **VW/Audi TP 2.0** (`0x490` / `0x491`) in the uniform format:
 
 ```text
 <Opcode> <PayloadLength> <PayloadBytes...>
@@ -25,17 +27,19 @@ On CAN-connected clusters, the **CAN Gateway (J533)** bridges MOST `FBlock 0x90`
 
 | Physical Bus | Speed | IDs / Addressing |
 | --- | --- | --- |
-| **Cluster CAN** | **500 kbps** | `0x490` (MMI / Gateway / Injector → Cluster)<br>`0x491` (Cluster → MMI / Gateway / Injector) |
+| **Cluster CAN** | **500 kbps** | `0x490` (MMI / V850 / Gateway / Injector → Cluster)<br>`0x491` (Cluster → MMI / V850 / Gateway / Injector) |
 | **MOST Bus** | MOST25 | `FBlock 0x90`, `Inst 0x01` (DDP 1.0) or `Inst 0x04` (DDP 2.0) |
 
 ---
 
 ## 1. Transport Layer: VW/Audi CAN TP 2.0 (`0x490` / `0x491`)
 
+Disassembled and verified against `V850app.bin` (`cfTP20`, 10 ms state machine tick, static channel `0` config `0x0490` / `0x0491`).
+
 CAN frames use **variable DLC (1–8 bytes)** depending on the frame type:
-- Control frames (`A3`, `A8`, `BX`, `9X`): **DLC 1**
-- Channel parameter frames (`A0`, `A1`): **DLC 6**
-- Data frames (`2X` body, `1X` end): **DLC 2–8** (Byte 0 = TP 2.0 header, Bytes 1..7 = up to 7 payload bytes)
+- Control frames (`A3`, `A4`, `A8`, `BX`, `9X`): **DLC 1**
+- Channel parameter frames (`A0`, `A1`): **DLC 6** (or DLC 2 in short fallback mode)
+- Data frames (`0X`, `1X`, `2X`, `3X`): **DLC 2–8** (Byte 0 = TP 2.0 header, Bytes 1..7 = up to 7 payload bytes)
 
 > In the DDP opcode sections below, the TP 2.0 header byte (Byte 0) is omitted for readability.
 
@@ -47,41 +51,62 @@ For data and ACK frames, Byte 0 splits into two 4-bit nibbles:
 
 | Type | Name | DLC | Description | Example |
 | --- | --- | --- | --- | --- |
-| `0xA0` | `TP_OPEN` | 6 | Open channel + timing params (`A0 0F 8A FF 4A FF`) | `A0 0F 8A FF 4A FF` |
-| `0xA1` | `TP_OPEN_RESP` / `PONG` | 6 | Channel open response & keep-alive reply (`A1 0F 8A FF 4A FF`) | `A1 0F 8A FF 4A FF` |
+| `0xA0` | `TP_OPEN` / `PARAM_REQ` | 6 | Open channel + timing params (`A0 0F 8A FF 4A FF`) | `A0 0F 8A FF 4A FF` |
+| `0xA1` | `TP_OPEN_RESP` / `PONG` | 6 (or 2) | Channel open response & keep-alive reply (`A1 0F 8A FF 4A FF`) | `A1 0F 8A FF 4A FF` |
 | `0xA3` | `TP_PING` | 1 | Keep-alive heartbeat ("Are you still there?") | `A3` |
+| `0xA4` | `TP_BREAK` | 1 | Request peer to abort current multi-frame TX | `A4` |
 | `0xA8` | `TP_DISCONNECT` | 1 | Logical channel reset / disconnect ("Kill Switch") | `A8` |
-| `0x20` | `DATA BODY` | 8 | Intermediate frame of a multi-frame message (no immediate ACK) | `0x25` |
-| `0x10` | `DATA END` | 2–8 | Single frame **or** last frame of a multi-frame message (expects ACK) | `0x15` |
+| `0x00` | `DATA BODY (ACK)` | 8 | Intermediate frame at **block-size boundary (`BS`)**; more frames follow, expects ACK | `0x0E` |
+| `0x10` | `DATA END (ACK)` | 2–8 | Single frame **or** last frame of a multi-frame message; expects ACK | `0x15` |
+| `0x20` | `DATA BODY` | 8 | Intermediate frame of a multi-frame message; no immediate ACK | `0x25` |
+| `0x30` | `DATA END (NO ACK)` | 2–8 | Last frame without ACK request *(handled on RX by V850)* | `0x35` |
 | `0xB0` | `ACK` (Ready) | 1 | Acknowledgment; low nibble = **next sequence number** expected | `0xB5` |
-| `0x90` | `ACK_BUSY` (RNR) | 1 | Receiver busy / sync lost; low nibble = sequence number `X` | `0x95` |
+| `0x90` | `ACK_BUSY` (RNR) | 1 | Receiver busy (pause 100 ms); low nibble = **next sequence number** expected | `0x95` |
 
-### Sequence Counter & ACK Rules
+*(Dynamic TP 2.0 channels on other ECUs use 7-byte `0xC0`/`0xD0` setup frames on `0x200 + id`; the Cluster DIS channel `0x490`/`0x491` is a **static** channel and starts directly with `0xA0`.)*
+
+### Timing Byte Encoding (`A0` / `A1` Parameters)
+Default V850 DIS parameters: **`A0 0F 8A FF 4A FF`** (`BS = 15`, `T1 = 100 ms`, `T2 = unused`, `T3 = 10 ms`, `T4 = unused`).
+
+Bits `7..6` encode the time unit, bits `5..0` encode the value (`0..63`):
+- `00` (`0x00..0x3F`): `0.1 ms` steps (`0..6.3 ms`)
+- `01` (`0x40..0x7F`): `1 ms` steps (`0x4A` = `10 × 1 ms` = **10 ms**, `T3` inter-frame gap)
+- `10` (`0x80..0xBF`): `10 ms` steps (`0x8A` = `10 × 10 ms` = **100 ms**, `T1` ACK timeout)
+- `11` (`0xC0..0xFF`): `100 ms` steps (`0xFF` = unused)
+
+### Sequence Counter, ACK, Busy (`0x9X`) & Exact Rewind Rules (V850-Verified)
 - **Independent TX/RX counters:** `0x490` (MMI → Cluster) and `0x491` (Cluster → MMI) each maintain their **own** 4-bit sequence counter (`0..15`, reset to `0` on `A0`/`A1`).
-  - When `0x490` sends a frame with seq `N`, the cluster ACKs on `0x491` with `0xB0 | ((N + 1) & 0x0F)`.
-  - When `0x491` sends a frame with seq `M`, the MMI ACKs on `0x490` with `0xB0 | ((M + 1) & 0x0F)`.
-- **Strict sequential TX:** Wait for the cluster's `0xBX` ACK after every `0x1X` DATA END frame, and start your next transmission with the exact sequence number `X` returned in `0xBX`.
-- **Note on sequence numbering:** The 4-bit counter is strictly a transport-layer sequence counter (not a request-to-response pairing ID). Because the cluster can transmit autonomous messages (like `0x33` DisplayStatus or `0x3B` notifications), its TX counter advances independently of the MMI's TX counter.
+  - Bit 5 of a data header (`0x20`) controls ACK requests: `(hdr & 0x20) == 0` (`0x0X` or `0x1X`) requests an immediate `0xBX` ACK.
+  - Bit 4 (`0x10`) marks the last frame of the message (`0x1X` or `0x3X`).
+  - On RX, only frames matching `rx_seq` are appended and increment `rx_seq`. Out-of-order frames do not increment `rx_seq`, so the next `0xBX` ACK tells the sender the exact missed sequence number.
+- **Note on sequence numbering:** The 4-bit counter is strictly a transport-layer sequence counter (not a request-to-response pairing ID). Because the cluster can transmit autonomous messages (such as `0x33` DisplayStatus or `0x3B` notifications), its TX counter advances independently of the MMI's TX counter.
+- **Block-size (`BS`) boundary:** When sending messages longer than `BS * 7` bytes (default `15 * 7 = 105` bytes), the `BS`-th frame uses **`0x00 | seq`** (NOT `0x10 | seq`) to request an intermediate ACK without ending the message.
+- **ACK Timeout (`T1`):** V850 sets the ACK timeout to `(T1_ms + 50) / 10 + 1` ticks (**160 ms** for `T1 = 100 ms`). On timeout, it rewinds **only the last frame** (`tx_offset -= last_frame_len`, `tx_seq--`) and retries up to **3 times** before sending **`0xA8`**.
+- **Hardware Busy (`0x9X`) & Sequence-Mismatch Rewind:**
+  - `0x9X` does **not** mean "wait X × 10 ms" — it means "I am busy (pause **`100 ms`**), and the next sequence I expect is `X`."
+  - For **both** `0xBX` and `0x9X`, if `X == tx_seq`, the block is accepted (and on `0x9X`, the next transmission is delayed by `100 ms`).
+  - If `X != tx_seq` (the receiver missed frames in a burst), V850 rewinds the exact number of unacknowledged bytes:
+    ```text
+    missed_frames = (tx_seq - ack_seq) & 0x0F
+    rewind_bytes  = (missed_frames - 1) * 7 + last_frame_len
+    ```
+    and resumes transmitting from `tx_seq = ack_seq` (up to **6 retries** before sending **`0xA8`**).
 
-### Hardware Busy (`0x9X` — Receiver Not Ready)
-Receiving `0x9X` does **not** mean "wait X × 10 ms". The low nibble `X` is the sequence number the cluster is currently busy with or expects next:
-- **Single-frame scenario:** The cluster is busy processing sequence `X`. **Do not resend immediately** — reset your ACK timeout and wait for the follow-up `0xBX` ACK.
-- **Multi-frame burst scenario:** The cluster lost sync starting at sequence `X`. Abort the burst, wait ~50–100 ms, and **resend the entire multi-frame block** from the start sequence.
-
-### Heartbeat / Keep-Alive (`A3` ↔ `A1`)
-Both sides must keep heartbeats alive or the channel drops after ~5 seconds of silence:
-- **Ping:** `A3` (DLC 1) — depending on the car/gateway, either the cluster (`0x491`, observed on A8 4E) or the MMI/gateway (`0x490`, observed on DDP 2.0 CAN) sends `A3` every ~1 s.
-- **Pong:** `A1 0F 8A FF 4A FF` (DLC 6) — always reply immediately when you receive `A3`.
-
-### Channel Disconnect (`0xA8` — Fail-Fast Rule)
-The cluster sends (or echoes) `A8` if you ignore a `0x09` error, fail to respond to `A3` pings, fail to ACK incoming frames, or when Kl.15 (ignition) turns off.
-- **Fail-Fast:** On receiving `A8`, immediately stop transmitting, flush all TX queues, mark the channel disconnected, wait briefly, and restart from a fresh `A0 → A1` handshake.
+### Handshake, Keep-Alive (`A3` ↔ `A1`) & Disconnect (`A8`) Timings (V850-Verified)
+- **Open Retries (`0xA0`):** After sending `A0 0F 8A FF 4A FF`, V850 waits **`100 ms`** for `A1` and retries up to **11 times** before sending **`A8`** and resetting.
+- **Keep-Alive (`A3` ↔ `A1`):**
+  - The initiator becomes keep-alive master on receiving `A1`: it sends its first `A3` after **`1050 ms`**, then every **`1000 ms`**. Each `A1` pong resets the retry counter to **7**; **7 unanswered `A3` pings** trigger **`A8`**.
+  - The responder replies immediately with `A1 0F 8A FF 4A FF` to every `A3` and resets a **`1050 ms`** fallback timer; if the peer stops pinging for `1050 ms`, the responder automatically takes over sending `A3`.
+- **TX Priority Order (every 10 ms tick when `T3` inter-frame timer == 0):**
+  1. Pending `A1` Pong → 2. `A3` Keep-Alive Ping → 3. `A4` Break → 4. `BX`/`9X` RX ACK → 5. ACK-timeout single-frame retransmit → 6. Next data frame (when not waiting for ACK and `busy_timer == 0`) → 7. Re-parameterization (`A0`).
+- **Channel Disconnect (`0xA8` — Fail-Fast Rule):** On receiving `A8` (e.g. ignored `0x09` error, missed keep-alive/ACK, or Kl.15 ignition OFF), immediately stop transmitting, flush all TX queues, echo `A8` / mark disconnected, and restart from a fresh `A0 → A1` handshake.
 
 ---
 
 # PART A — DDP 1.0 (`FBlock 0x90`, `Inst 0x01`)
 
 Used on MMI 2G / 2G High and MMI 3G with CAN clusters (A8 4E, A6 4F, Q7 4L, early B8).
+*(Note: `P1001/MuIOC/V850app.bin` only implements DDP 2.0; DDP 1.0 MOST↔CAN translation is handled by the external CAN Gateway J533.)*
 
 The DDP 1.0 cluster operates as a **VRAM Pointer State Machine**:
 1. **Claim / Focus (`36 01 XX`)** points the cluster's write cursor at Zone `XX`.
@@ -343,53 +368,67 @@ Audi encodes special glyphs/icons using a 3-byte `EE 80 XX` sequence (extended f
 # PART B — DDP 2.0 (`FBlock 0x90`, `Inst 0x04`)
 
 Used on newer MMI 3G / 3G+ clusters (e.g. A4/A5 B8 FL, Q5, A6/A7 C7, A8 D4).
+All 32 CAN TX handlers and all 4 CAN RX parsers have been directly verified in **`V850app.bin` (`DDPS`, `0x29240`–`0x2a0da`)** as well as `MMI3GApplication`.
 
 ### Key Differences from DDP 1.0
 1. **No `30` FrameRequest / `36` Claim / `32` Release cycle.** Every draw command includes an explicit `frameId` byte.
 2. **Dual `Draw` (`0xA0..0xB3`) vs `Update` (`0xC0..0xD3`) opcodes:** `Draw` writes into the cluster's frame cache; `Update` writes and immediately refreshes the visible screen.
-3. **Frame visibility & focus** are controlled via `SetFrameStatus` (`0x30`), `FrameUpdate` (`0x31`), and cluster-reported `DisplayStatus` (`0x33`).
+3. **Frame visibility & focus** are controlled via `SetFrameStatus` (`0x30`), `FrameUpdate` (`0x31`), `GetDisplayStatus` (CAN TX **`0x32 0x00`**), and cluster-reported `DisplayStatus` (CAN RX **`0x33`**).
 4. **System state broadcasts** (`0x40..0x43`) tell the cluster HMI, Navigation, Telephone, and Media readiness.
 5. **New UI primitives:** Compass (`0xA1`/`0xC1`), Lane Guidance (`0xA3`/`0xA4`), Traffic Signs (`0xA5`/`0xC5`), Horizontal Deviation Bar (`0xA6`/`0xC6`), Color (`0xB2`/`0xD2`), TextStyle (`0xB3`/`0xD3`), and CodePage (`0x34`).
 
-### Live-CAN Verified DDP 2.0 Handshake (`0x490` / `0x491`)
+### Live-CAN & V850-Verified DDP 2.0 Handshake (`0x490` / `0x491`)
 
-Verified from live Cluster CAN capture + `MMI3GApplication` (`CDataDisplayDDP2FSM`):
-
-1. **TP 2.0 Open & Keep-Alive:** Same as DDP 1.0 (`A0 0F 8A FF 4A FF` ↔ `A1 0F 8A FF 4A FF`; `0x490` polls `A3` every ~1 s ↔ `0x491` replies `A1 ...`).
+1. **TP 2.0 Open & Keep-Alive:** Same as DDP 1.0 (`A0 0F 8A FF 4A FF` ↔ `A1 0F 8A FF 4A FF`; `0x490` polls `A3` after `1050 ms` then every `1000 ms` ↔ `0x491` replies `A1 ...`).
 2. **Autonomous `DisplayStatus` (`0x33`)** may arrive from the cluster even before Power init — always ACK it (`0xBX`)!
    - Observed live examples:
      - `33 06 01 05 01 0D 00 00` → `context=0x01, reason=0x05, numVis=1, frame=0x0D (focus=0, offset=0)`
      - `33 09 02 05 02 0B 00 00 04 00 00` → `context=0x02, reason=0x05, numVis=2, frames=0x0B & 0x04`
 3. **Power OFF → Power ON → Version:**
-   - `→ 0x490`: `00 02 3F 02` (**note `0x3F`**, unlike DDP 1.0's `0x4D`!)
-   - `← 0x491`: `01 03 48 02 02` (**ACK this with `0xBX`!** Response opcode is `0x01`, cluster addr `0x48`)
+   - `→ 0x490`: `00 02 3F 02` (**V850 forwards `0x3F` verbatim**, unlike DDP 1.0's `0x4D`!)
+   - `← 0x491`: `01 03 48 02 02` (**ACK with `0xBX`!** Response opcode `0x01`, cluster addr `0x48`)
    - `→ 0x490`: `00 02 3F 01` → `← 0x491`: `01 03 48 02 01`
-   - `→ 0x490`: `02 01 3F` → `← 0x491`: `03 <len> 48 <21-field version fingerprint>` (includes `WindowCaching` flag and up to 18 unsupported frame IDs).
+   - `→ 0x490`: `02 01 3F` → `← 0x491`: `03 <len> 48 <ident> <4B raw sw_version> <windowCaching> ...` (21-field version fingerprint, including `WindowCaching` and up to 18 unsupported frame IDs).
 4. **Operating immediately** (no `FrameRequest` step!).
 
-### Complete DDP 2.0 Opcode / FuncID Table (33 Functions, Firmware-Verified)
+### Important V850 MOST ↔ CAN Gateway Translation Quirks (`V850app.bin`)
 
-| Draw (`0x03XX`) | Update (`0x03XX`) | Name | Verified Parameters |
-| --- | --- | --- | --- |
-| `00` (`0x0300`) | — | **Power** | TX: `(addr=0x3F, mode: 1=ON / 2=OFF)`; CAN RX: `01 03 48 <old> <new>` |
-| `02` (`0x0302`) | — | **Version** | TX: `(addr=0x3F)`; RX: 21-field extended fingerprint |
-| `30` (`0x0330`) | — | **SetFrameStatus** | `(u8 hdr, pairs of [frameId, status])` *(Frame `0x07` = 30 s Compass timer)* |
-| `31` (`0x0331`) | — | **FrameUpdate** | `(u8 hdr, pairs of [frameId, param])` |
-| `33` (`0x0333`) | — | **DisplayStatus** | TX: `()`; RX: `(u8 context, u8 reason, u8 numVis, [frame, focus, offset]×N)` |
-| `34` (`0x0334`) | — | **SetCodePage** | `(u8 codePage)` |
-| `40` (`0x0340`) | — | **DrawHMIState** | `(u8 mmi[0..2], u8 display[0..2], u8 audio[0..2])` |
-| `41` (`0x0341`) | — | **DrawNavigationState** | `(u8 navi[0..3], u8 rguide[0..6])` |
-| `42` (`0x0342`) | — | **DrawTelephoneState** | `(u8 phone[0..3], u8 callState[0..4], u8 callType[0..3])` |
-| `43` (`0x0343`) | — | **DrawMediaState** | `(u8 media[0..3])` |
-| `A0` (`0x03A0`) | `C0` (`0x03C0`) | **RGI (Maneuver)** | `(u8 frame, u8 mainElem[0..37], u8 dir[default 0xFF], Stream[<=20])` |
-| `A1` (`0x03A1`) | `C1` (`0x03C1`) | **Compass** | `(u8 frame, u8 mode[0..4], s16 angle, Stream[<=4])` |
-| `A2` (`0x03A2`) | `C2` (`0x03C2`) | **DistanceBar** | `(u8 frame, Stream[0B=hide | 1B=fill])` |
-| `A3` (`0x03A3`) | `C3` (`0x03C3`) | **LaneGuidanceHeader** | `(u8 frame, u8 boxID, u8 shift, u8 numLanes, u8 laneStructure)` |
-| `A4` (`0x03A4`) | `C4` (`0x03C4`) | **LaneGuidanceData** | `(u8 frame, u8 boxID, u8 laneRec, u8 shape, Stream[<=3])` |
-| `A5` (`0x03A5`) | `C5` (`0x03C5`) | **TrafficSign** | `(u8 frame, u8 cellNo, u8 symbol, u8 restriction)` |
-| `A6` (`0x03A6`) | `C6` (`0x03C6`) | **HorizDistBar (DevBar)** | `(u8 frame, Stream[0B=hide | 1B=deviation])` |
-| `B0` (`0x03B0`) | `D0` (`0x03D0`) | **Text** | `(u8 frame, u8 cellNo, u8 style, String[<=97B in PresCtrl / <=100B FBlock])` |
-| `B1` (`0x03B1`) | `D1` (`0x03D1`) | **Cursor** | `(u8 frame, u8 position, u8 style, u8 sl_length, u8 sl_pos)` |
-| `B2` (`0x03B2`) | `D2` (`0x03D2`) | **Color** | `(u8 frame, u8 cellNo, Stream[<=6])` |
-| `B3` (`0x03B3`) | `D3` (`0x03D3`) | **TextStyle** | `(u8 frame, u8 cellNo, u8 font, u8 style)` |
-| *(MOST `0x0405`)* | — | **TxBufferStatus** | MOST-only flow control (`Get(idx: 1..255)`, 500 ms poll in queue mode) |
+If you are talking directly to a DDP 2.0 cluster over CAN (bypassing the MMI/V850), note these exact differences from MOST `FBlock 0x90 Inst 0x04`:
+
+- **`GetDisplayStatus` is CAN `0x32 00` (NOT `0x33`!):** MOST `FuncID 0x0333 Get` translates to CAN TX **`0x32 00`** (`V850app.bin` `0x29fb4`). CAN opcode **`0x33`** is RX-only (`Cluster → MMI`).
+- **`Version` RX (`0x03`) keeps `0x48` and uses raw 4-byte ASCII `sw_version`:**
+  - For **`0x01` (Power RX)** (`0x2926c`), V850 checks `byte[2] == 0x48` and strips `0x48` before forwarding `<old> <new>` to MOST.
+  - For **`0x03` (Version RX)** (`0x292e4`), V850 checks `byte[2] == 0x48` and **keeps `0x48`** as field 0 (`manufacturer`), then wraps the raw 4-byte CAN `sw_version` (`byte[4..7]`) into a 6-byte MOST string (`0x01 <4 chars> 0x00`). On raw CAN, do **not** strip `0x48`, and read `sw_version` as 4 raw bytes with no `0x01` prefix and no `0x00` NUL.
+- **`Text` (`0xB0` / `0xD0`) has no encoding byte and no NUL terminator on CAN (`0x29bc8` / `0x29842`):** V850 strips the MOST string encoding prefix byte and stops at the NUL terminator, sending `[0xB0/0xD0, 3 + strlen, frame, cell, style, chars...]` (max 100 payload bytes total).
+- **`LaneGuidanceData` (`0xA4` / `0xC4`) payload quirk (`0x29ce6` / `0x29960`):** V850 computes `len = buf[3] - 2` and transmits from `&buf[3]` rather than forwarding `buf[0..]` directly.
+- **`TxBufferStatus` (`0x0405`) never appears on CAN (`0x296fc`):** It is answered locally by the V850 reporting free slots in its 8-slot CAN TX ring.
+- **Complete V850 CAN RX parser (`0x29240`):** Only 4 incoming opcodes are handled from the cluster: `0x01` (Power), `0x03` (Version), `0x33` (DisplayStatus), and `0x09` (Error, logged only).
+
+### Complete DDP 2.0 CAN / MOST Opcode Table (32 CAN TX + 4 CAN RX, Firmware-Verified)
+
+| CAN TX / Draw | CAN TX / Update | MOST `FuncID` | Name | Verified CAN Wire Payload (after `<Op> <Len>`) |
+| --- | --- | --- | --- | --- |
+| `00` | — | `0x0300` | **Power** | TX (len 2): `(addr=0x3F, mode: 1=ON / 2=OFF)`; CAN RX `01`: `(0x48, old, new)` |
+| `02` | — | `0x0302` | **Version** | TX (len 1): `(addr=0x3F)`; CAN RX `03`: `(0x48, ident, 4B raw sw_ver, 17+ fields)` |
+| *(RX `09`)* | — | *(Error)* | **DDP Error** | CAN RX `09`: error bytes (logged by V850) |
+| `30` | — | `0x0330` | **SetFrameStatus** | Var (`1 + 2*N`): `(u8 count, [frameId, status]×N)` *(Frame `0x07` = 30 s Compass timer)* |
+| `31` | — | `0x0331` | **FrameUpdate** | Var (`1 + 2*N`): `(u8 count, [frameId, param]×N)` |
+| `32` | — | `0x0333` (`Get`) | **GetDisplayStatus** | TX (len 0): `32 00` → triggers cluster CAN RX **`33`** |
+| *(RX `33`)* | — | `0x0333` (`Status`) | **DisplayStatus** | CAN RX `33`: `(u8 context, u8 reason, u8 numVis, [frame, focus, offset]×N)` |
+| `34` | — | `0x0334` | **SetCodePage** | Len 1: `(u8 codePage)` |
+| `40` | — | `0x0340` | **DrawHMIState** | Len 3: `(u8 mmi[0..2], u8 display[0..2], u8 audio[0..2])` |
+| `41` | — | `0x0341` | **DrawNavigationState** | Len 2: `(u8 navi[0..3], u8 rguide[0..6])` |
+| `42` | — | `0x0342` | **DrawTelephoneState** | Len 3: `(u8 phone[0..3], u8 callState[0..4], u8 callType[0..3])` |
+| `43` | — | `0x0343` | **DrawMediaState** | Len 1: `(u8 media[0..3])` |
+| `A0` | `C0` | `0x03A0` / `0x03C0` | **RGI (Maneuver)** | Var: `(u8 frame, u8 mainElem[0..37], u8 dir[default 0xFF], Stream[<=20])` |
+| `A1` | `C1` | `0x03A1` / `0x03C1` | **Compass** | Var: `(u8 frame, u8 mode[0..4], s16 BE angle, Stream[<=4])` |
+| `A2` | `C2` | `0x03A2` / `0x03C2` | **DistanceBar** | Var (1 or 2 B): `(u8 frame, [u8 fill])` *(1 byte = hide, 2 bytes = show)* |
+| `A3` | `C3` | `0x03A3` / `0x03C3` | **LaneGuidanceHeader** | Len 5: `(u8 frame, u8 boxID, u8 shift, u8 numLanes, u8 laneStructure)` |
+| `A4` | `C4` | `0x03A4` / `0x03C4` | **LaneGuidanceData** | Var: V850 sends `buf[3]-2` bytes starting at `&buf[3]` *(see quirk above)* |
+| `A5` | `C5` | `0x03A5` / `0x03C5` | **TrafficSign** | Len 4: `(u8 frame, u8 cellNo, u8 symbol, u8 restriction)` |
+| `A6` | `C6` | `0x03A6` / `0x03C6` | **HorizDistBar (DevBar)** | Var (1 or 2 B): `(u8 frame, [u8 deviation])` *(1 byte = hide, 2 bytes = show)* |
+| `B0` | `D0` | `0x03B0` / `0x03D0` | **Text** | Var: `(u8 frame, u8 cellNo, u8 style, chars[<=97B, no NUL])` |
+| `B1` | `D1` | `0x03B1` / `0x03D1` | **Cursor** | Len 5: `(u8 frame, u8 position, u8 style, u8 sl_length, u8 sl_pos)` |
+| `B2` | `D2` | `0x03B2` / `0x03D2` | **Color** | Var: `(u8 frame, u8 cellNo, Stream[<=6])` |
+| `B3` | `D3` | `0x03B3` / `0x03D3` | **TextStyle** | Len 4: `(u8 frame, u8 cellNo, u8 font, u8 style)` |
+| *(Local)* | — | `0x0405` | **TxBufferStatus** | V850/MOST-only local flow control (8-slot TX FIFO free count; never on CAN) |
